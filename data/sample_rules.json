@@ -1,0 +1,287 @@
+{
+  "about": "Sample rule JSONs for the reconciliation agent. Section 1 = process settings, Section 2 = one rule per pattern and variant, Section 3 = special cases (custom SQL, unsupported), Section 4 = how a rule looks when stored with provenance and approval.",
+
+  "1_process_settings": [
+    {
+      "process_id": "vendor_payments",
+      "name": "Vendor Payments Reconciliation",
+      "source_table": "dbo.recon_txn",
+      "id_column": "txn_id",
+      "date_column": "value_date",
+      "side_from": "column",
+      "side_column": "dr_cr",
+      "credit_value": "C",
+      "debit_value": "D",
+      "amount_column": "amount",
+      "amount_is_signed": false,
+      "global_filters": [
+        { "column": "status", "op": "not_equals", "value": "REVERSED" },
+        { "column": "account", "op": "equals", "value": "4010" }
+      ],
+      "rule_order": ["VP-R1", "VP-R2", "VP-R3"]
+    },
+    {
+      "process_id": "suspense_clearing",
+      "name": "Suspense Account Clearing",
+      "source_table": "dbo.suspense_items",
+      "id_column": "item_id",
+      "date_column": "posting_date",
+      "side_from": "sign",
+      "amount_column": "amount",
+      "amount_is_signed": true,
+      "debit_sign": "negative",
+      "abs_column": "abs",
+      "global_filters": [
+        { "column": "new_reference", "op": "is_not_null" }
+      ],
+      "rule_order": ["SC-RA", "SC-RB", "SC-RC"]
+    }
+  ],
+
+  "2_rules": [
+    {
+      "rule_id": "VP-R1",
+      "name": "Transaction ID exact match",
+      "description": "Match one credit to one debit where Transaction ID is the same and amounts are equal.",
+      "pattern": "one_to_one",
+      "priority": 1,
+      "keys": [
+        { "role": "transaction_id", "credit_column": "txn_ref", "debit_column": "txn_ref", "compare": "equals", "normalize": ["trim", "upper"] }
+      ],
+      "lookups": [],
+      "filters": [],
+      "amount_check": "equals",
+      "params": { "tolerance": 0, "date_window_days": null },
+      "on_multiple_candidates": "skip",
+      "investigation_hints": []
+    },
+    {
+      "rule_id": "VP-R2",
+      "name": "Cheque number with rounding tolerance",
+      "description": "Match on Cheque Number. Amount may differ by up to 1 rupee.",
+      "pattern": "one_to_one",
+      "priority": 2,
+      "keys": [
+        { "role": "cheque_no", "credit_column": "cheque_no", "debit_column": "cheque_no", "compare": "equals", "normalize": ["trim", "remove_leading_zeros"] }
+      ],
+      "lookups": [],
+      "filters": [],
+      "amount_check": "equals",
+      "params": { "tolerance": 1.0, "date_window_days": null },
+      "on_multiple_candidates": "flag_for_review",
+      "investigation_hints": []
+    },
+    {
+      "rule_id": "VP-R3",
+      "name": "Amount and date only, unique amounts",
+      "description": "No reference available. Match a credit and a debit with the exact same amount within 2 days, only if the amount appears once on each side.",
+      "pattern": "one_to_one",
+      "priority": 3,
+      "keys": [],
+      "lookups": [],
+      "filters": [],
+      "amount_check": "equals",
+      "params": { "tolerance": 0, "date_window_days": 2 },
+      "on_multiple_candidates": "skip",
+      "investigation_hints": ["description"]
+    },
+    {
+      "rule_id": "AP-R4",
+      "name": "Invoice number from description, one credit to many debits",
+      "description": "Extract invoice number (INV-xxxx) from credit Description, match to Invoice No on debits. Debits must add up to the credit.",
+      "pattern": "one_to_many",
+      "priority": 1,
+      "one_side": "CREDIT",
+      "keys": [
+        {
+          "role": "invoice_no",
+          "credit_column": "description",
+          "debit_column": "invoice_no",
+          "compare": "extract_then_equals",
+          "extract_from": "CREDIT",
+          "extract_pattern": "INV-\\d+",
+          "normalize": ["upper", "remove_spaces"]
+        }
+      ],
+      "lookups": [],
+      "filters": [],
+      "amount_check": "sum_equals",
+      "params": { "tolerance": 0, "date_window_days": null },
+      "on_multiple_candidates": "skip",
+      "investigation_hints": ["description"]
+    },
+    {
+      "rule_id": "CARD-R1",
+      "name": "Card settlements, many credits to one debit",
+      "description": "Many settlement credits with the same Merchant ID and Settlement Date match one debit. Total within 5 rupees.",
+      "pattern": "one_to_many",
+      "priority": 1,
+      "one_side": "DEBIT",
+      "keys": [
+        { "role": "merchant_id", "credit_column": "merchant_id", "debit_column": "merchant_id", "compare": "equals", "normalize": ["trim"] },
+        { "role": "settlement_date", "credit_column": "settlement_date", "debit_column": "settlement_date", "compare": "equals", "normalize": [] }
+      ],
+      "lookups": [],
+      "filters": [],
+      "amount_check": "sum_equals",
+      "params": { "tolerance": 5.0, "date_window_days": null },
+      "on_multiple_candidates": "skip",
+      "investigation_hints": []
+    },
+    {
+      "rule_id": "TRS-R1",
+      "name": "Batch totals",
+      "description": "Credits and debits with the same Batch ID: credit total must equal debit total.",
+      "pattern": "many_to_many_by_key",
+      "priority": 1,
+      "keys": [
+        { "role": "batch_id", "credit_column": "batch_id", "debit_column": "batch_id", "compare": "equals", "normalize": ["trim", "upper"] }
+      ],
+      "lookups": [],
+      "filters": [],
+      "amount_check": "totals_equal",
+      "params": { "tolerance": 0, "date_window_days": null },
+      "partial_match": false,
+      "investigation_hints": []
+    },
+    {
+      "rule_id": "SC-RA",
+      "name": "Rule A - many-to-many on New Reference and abs amount",
+      "description": "Group by New Reference and abs amount. Signed amounts in each group must add up to exactly zero. Match the whole group; if it does not add up, leave every item unmatched. No date check, the date is part of New Reference.",
+      "pattern": "many_to_many_by_key",
+      "priority": 1,
+      "keys": [
+        { "role": "reference", "credit_column": "new_reference", "debit_column": "new_reference", "compare": "equals", "normalize": [] },
+        { "role": "abs_amount", "credit_column": "abs", "debit_column": "abs", "compare": "equals", "normalize": [] }
+      ],
+      "lookups": [],
+      "filters": [],
+      "amount_check": "totals_equal",
+      "params": { "tolerance": 0, "date_window_days": null },
+      "require_both_sides": true,
+      "partial_match": false,
+      "investigation_hints": ["new_description"]
+    },
+    {
+      "rule_id": "VND-R1",
+      "name": "Vendor group via lookup",
+      "description": "Convert credit Vendor Code to Vendor Group using the vendor master, then match a debit on Vendor Group and amount.",
+      "pattern": "one_to_one",
+      "priority": 1,
+      "keys": [
+        { "role": "vendor_group", "credit_column": "vendor_group", "debit_column": "vendor_group", "compare": "equals", "normalize": ["trim", "upper"] }
+      ],
+      "lookups": [
+        {
+          "side": "CREDIT",
+          "from_column": "vendor_cd",
+          "lookup_table": "dbo.vendor_master",
+          "lookup_key": "vendor_cd",
+          "return_column": "vendor_group",
+          "as": "vendor_group",
+          "if_not_found": "exclude_row"
+        }
+      ],
+      "filters": [],
+      "amount_check": "equals",
+      "params": { "tolerance": 0, "date_window_days": null },
+      "on_multiple_candidates": "flag_for_review",
+      "investigation_hints": []
+    },
+    {
+      "rule_id": "CUST-R1",
+      "name": "Customer name similarity",
+      "description": "Descriptions are similar (e.g. ABC Traders Pvt Ltd vs ABC TRADERS PRIVATE LIMITED), amount equal, dates within 5 days.",
+      "pattern": "one_to_one",
+      "priority": 4,
+      "keys": [
+        {
+          "role": "party_name",
+          "credit_column": "description",
+          "debit_column": "description",
+          "compare": "fuzzy",
+          "fuzzy_method": "token_set_ratio",
+          "fuzzy_threshold": 0.85,
+          "normalize": ["upper", "remove_special_chars", "expand_abbreviations"]
+        }
+      ],
+      "lookups": [],
+      "filters": [],
+      "amount_check": "equals",
+      "params": { "tolerance": 0, "date_window_days": 5 },
+      "on_multiple_candidates": "flag_for_review",
+      "investigation_hints": []
+    },
+    {
+      "rule_id": "SUSP-R9",
+      "name": "Amount-only subset for leftovers",
+      "description": "For leftover suspense items, find up to 4 debits within the same week that add up to a credit.",
+      "pattern": "amount_subset",
+      "priority": 9,
+      "one_side": "CREDIT",
+      "keys": [],
+      "lookups": [],
+      "filters": [
+        { "column": "account", "op": "equals", "value": "SUSPENSE" }
+      ],
+      "amount_check": "sum_equals",
+      "params": { "tolerance": 0, "date_window_days": 7, "max_rows_in_group": 4, "max_candidates": 40 },
+      "on_multiple_candidates": "flag_for_review",
+      "investigation_hints": ["description"]
+    }
+  ],
+
+  "3_special_cases": [
+    {
+      "rule_id": "FX-R1",
+      "name": "Fee-adjusted match (custom SQL until a template exists)",
+      "description": "Credit equals debit minus a 2% bank fee, matched on Payment ID.",
+      "pattern": "custom_sql",
+      "priority": 2,
+      "custom_sql": "SELECT c.txn_id AS credit_id, d.txn_id AS debit_id FROM dbo.recon_txn c JOIN dbo.recon_txn d ON c.payment_id = d.payment_id WHERE c.dr_cr = 'C' AND d.dr_cr = 'D' AND c.value_date = @recon_date AND ABS(c.amount - d.amount * 0.98) <= 0.01 AND c.match_group_id IS NULL AND d.match_group_id IS NULL",
+      "custom_sql_reviewed_by": null,
+      "shareable": false,
+      "promote_candidate_note": "If fee-adjusted matching appears in 2-3 more processes, add an amount_adjustment building block."
+    },
+    {
+      "rule_no": 3,
+      "pattern": "unsupported",
+      "reason": "Rule requires matching across two source tables at different grains (invoice lines vs payment headers). No template supports this.",
+      "closest_pattern": "one_to_many",
+      "source_text": "Match each payment header to the invoice lines it covers...",
+      "status": "needs_human_review"
+    }
+  ],
+
+  "4_stored_rule_with_provenance": {
+    "rule_id": "VP-R2",
+    "process_id": "vendor_payments",
+    "template_id": "TPL-one_to_one-key-equals",
+    "template_version": 3,
+    "status": "active",
+    "pattern": "one_to_one",
+    "priority": { "value": 2, "source": "document" },
+    "keys": [
+      {
+        "role": "cheque_no",
+        "credit_column": { "value": "cheque_no", "source": "document" },
+        "debit_column": { "value": "cheque_no", "source": "document" },
+        "compare": { "value": "equals", "source": "document" },
+        "normalize": { "value": ["trim", "remove_leading_zeros"], "source": "user_answer", "question": "Should cheque numbers ignore leading zeros (000123 = 123)?" }
+      }
+    ],
+    "amount_check": { "value": "equals", "source": "document" },
+    "params": {
+      "tolerance": { "value": 1.0, "source": "document" },
+      "date_window_days": { "value": null, "source": "default_confirmed" }
+    },
+    "on_multiple_candidates": { "value": "flag_for_review", "source": "user_answer", "question": "If a cheque number matches two debits, skip or flag?" },
+    "source_document": { "doc_id": "DOC-0042", "section": "Rule 2", "file_hash": "sha256:..." },
+    "canonical_hash": "sha256:...",
+    "compiled_sql_id": "SQL-0187",
+    "generator_version": "1.4.0",
+    "test_run": { "test_date": "2026-11-30", "rows_matched": 156, "groups": 41, "unmatched_after_rule": 37 },
+    "approved_by": "ops.lead@company",
+    "approved_at": "2026-12-15T10:42:00+05:30"
+  }
+}

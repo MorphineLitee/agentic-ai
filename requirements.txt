@@ -1,0 +1,9 @@
+openai>=1.60
+chromadb>=1.0
+fastapi>=0.110
+uvicorn[standard]
+rank-bm25
+pydantic-settings
+python-dotenv
+pytest
+httpx
